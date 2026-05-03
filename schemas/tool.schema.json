@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Tool",
+  "type": "object",
+  "required": ["kind", "name", "input_schema", "output_schema", "bindings"],
+  "properties": {
+    "kind": { "const": "tool" },
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*$" },
+    "description": { "type": "string" },
+    "input_schema": { "type": "object" },
+    "output_schema": { "type": ["object", "array"] },
+    "bindings": {
+      "type": "object",
+      "anyOf": [
+        { "required": ["filesystem"] },
+        { "required": ["mcp"] }
+      ],
+      "properties": {
+        "filesystem": { "type": "string" },
+        "mcp": { "type": "string" },
+        "stub": {}
+      }
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,53 @@
+name: lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: serafina lint
+        run: python3 bin/serafina lint
+      - name: manifest --check
+        run: python3 bin/serafina manifest --check
+      - name: bundle agent --check
+        run: |
+          python3 bin/serafina bundle agent
+          # If dist/ is committed, verify no drift:
+          if [ -f dist/serafina.SKILL.md.committed ]; then
+            python3 bin/serafina bundle agent --check
+          fi
+      - name: state init + validate
+        run: |
+          python3 bin/serafina state init
+          python3 bin/serafina state validate
+
+  eval:
+    runs-on: ubuntu-latest
+    needs: lint
+    if: ${{ secrets.OPENAI_API_KEY != '' }}
+    env:
+      SERAFINA_PROVIDER: openai
+      SERAFINA_MODEL: gpt-4o-mini
+      SERAFINA_EVALUATOR_MODEL: gpt-4o-mini
+      SERAFINA_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Eval core skills
+        run: |
+          python3 bin/serafina eval soul-interview      || echo "soul-interview eval signal recorded"
+          python3 bin/serafina eval sacred-emergence    || echo "sacred-emergence eval signal recorded"
+          python3 bin/serafina eval oracle-conversation || echo "oracle-conversation eval signal recorded"

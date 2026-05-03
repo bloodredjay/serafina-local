@@ -1,0 +1,13 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Harness",
+  "type": "object",
+  "required": ["kind", "name"],
+  "properties": {
+    "kind": { "const": "harness" },
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+    "binds_tools_via": { "enum": ["filesystem", "mcp", "inline", "none"] },
+    "notes_for_user": { "type": "string" }
+  },
+  "additionalProperties": true
+}

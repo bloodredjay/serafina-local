@@ -1,0 +1,20 @@
+# Serafina runtime configuration.
+# Override any value via SERAFINA_* environment variables.
+
+[provider]
+name      = "lm-studio"
+base_url  = "http://localhost:1234/v1"
+api_key   = "lm-studio"
+model     = "qwen2.5-coder-32b-instruct"
+
+# Optional separate provider for the eval-loop evaluator (faster/smaller model).
+# If omitted, the primary provider is used for both roles.
+[provider.evaluator]
+name     = "lm-studio"
+base_url = "http://localhost:1234/v1"
+model    = "qwen2.5-7b-instruct"
+
+[eval]
+max_attempts          = 3
+primary_max_tokens    = 700
+evaluator_max_tokens  = 200

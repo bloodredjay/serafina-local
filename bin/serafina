@@ -1,0 +1,906 @@
+#!/usr/bin/env python3
+"""serafina — single-file CLI for the serafina-agentic folder.
+
+Commands:
+  lint                              Validate folder against all gates.
+  manifest [--check]                Regenerate or verify manifest.md.
+  state init [--force]              Create empty state files from schemas.
+  state validate                    Check state files conform.
+  provider doctor                   Ping configured LLM, list models.
+  generate skill <name>             Scaffold a new skill folder.
+  bundle skill <name> [--out PATH]  Per-skill drop-in SKILL.md.
+  bundle agent [--out PATH]         Whole-agent drop-in SKILL.md.
+  bundle ... --check                Verify dist/ matches sources.
+  eval <skill> [--fixture PATH]     Run skill against fixture(s).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+try:
+    import yaml
+except ImportError:
+    sys.stderr.write("Missing dependency: pyyaml. Run: pip install -r requirements.txt\n")
+    sys.exit(2)
+
+try:
+    from jsonschema import Draft7Validator
+except ImportError:
+    sys.stderr.write("Missing dependency: jsonschema. Run: pip install -r requirements.txt\n")
+    sys.exit(2)
+
+
+VERSION = "0.1.0"
+ROOT = Path(__file__).resolve().parent.parent
+
+PRESETS = {
+    "lm-studio":     {"base_url": "http://localhost:1234/v1",  "api_key": "lm-studio"},
+    "vllm":          {"base_url": "http://localhost:8000/v1",  "api_key": "EMPTY"},
+    "ollama":        {"base_url": "http://localhost:11434/v1", "api_key": "ollama"},
+    "openai":        {"base_url": "https://api.openai.com/v1", "api_key": ""},
+    "anthropic":     {"base_url": "https://api.anthropic.com", "api_key": ""},
+    "openai-compat": {"base_url": "",                          "api_key": ""},
+}
+
+
+# ─── Output helpers ─────────────────────────────────────────────────────
+
+class Out:
+    def __init__(self) -> None:
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+
+    def error(self, msg: str) -> None:
+        self.errors.append(msg)
+        sys.stderr.write(f"ERROR: {msg}\n")
+
+    def warn(self, msg: str) -> None:
+        self.warnings.append(msg)
+        sys.stderr.write(f"WARN:  {msg}\n")
+
+    def info(self, msg: str) -> None:
+        sys.stdout.write(f"{msg}\n")
+
+
+# ─── Frontmatter parsing ────────────────────────────────────────────────
+
+FM_RE = re.compile(r"^---\n(.*?)\n---\n?(.*)$", re.DOTALL)
+
+
+def parse_frontmatter(path: Path) -> tuple[dict[str, Any] | None, str]:
+    text = path.read_text(encoding="utf-8")
+    m = FM_RE.match(text)
+    if not m:
+        return None, text
+    try:
+        data = yaml.safe_load(m.group(1)) or {}
+    except yaml.YAMLError as e:
+        raise ValueError(f"{path}: invalid YAML frontmatter: {e}")
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: frontmatter must be a mapping")
+    return data, m.group(2)
+
+
+# ─── Registry ───────────────────────────────────────────────────────────
+
+@dataclass
+class Entry:
+    path: Path
+    kind: str
+    name: str
+    fm: dict[str, Any]
+    body: str
+
+
+@dataclass
+class Registry:
+    entries: list[Entry] = field(default_factory=list)
+    by_kind: dict[str, dict[str, Entry]] = field(default_factory=dict)
+
+    def add(self, e: Entry, out: Out) -> None:
+        bucket = self.by_kind.setdefault(e.kind, {})
+        if e.name in bucket:
+            out.error(f"{e.path}: duplicate {e.kind} name '{e.name}' (also at {bucket[e.name].path})")
+            return
+        bucket[e.name] = e
+        self.entries.append(e)
+
+    def has(self, kind: str, name: str) -> bool:
+        return name in self.by_kind.get(kind, {})
+
+
+KIND_DIRS = {
+    "identity":  "identity",
+    "protocol":  "protocols",
+    "tool":      "tools",
+    "state":     "state",
+    "harness":   "harness",
+    # skills live under skills/<name>/SKILL.md
+}
+
+
+def load_all(out: Out) -> Registry:
+    reg = Registry()
+    schemas: dict[str, Any] = {}
+    for kind in ["skill", "tool", "state", "protocol", "harness", "identity"]:
+        sp = ROOT / "schemas" / f"{kind}.schema.json"
+        if sp.exists():
+            schemas[kind] = json.loads(sp.read_text())
+
+    md_paths: list[Path] = []
+    md_paths.append(ROOT / "AGENTS.md")
+    for sub in ["identity", "protocols", "tools", "state", "harness"]:
+        d = ROOT / sub
+        if d.is_dir():
+            md_paths.extend(sorted(d.glob("*.md")))
+    skills_dir = ROOT / "skills"
+    if skills_dir.is_dir():
+        for sd in sorted(skills_dir.iterdir()):
+            if sd.is_dir():
+                sk = sd / "SKILL.md"
+                if sk.exists():
+                    md_paths.append(sk)
+
+    for p in md_paths:
+        if p.name == "README.md" or p.name == "manifest.md":
+            continue
+        try:
+            fm, body = parse_frontmatter(p)
+        except ValueError as e:
+            out.error(str(e))
+            continue
+        if fm is None:
+            out.error(f"{p}: missing YAML frontmatter (gate F-1)")
+            continue
+        kind = fm.get("kind")
+        if kind not in schemas:
+            out.error(f"{p}: unrecognized kind '{kind}' (gate F-1)")
+            continue
+
+        validator = Draft7Validator(schemas[kind])
+        errs = sorted(validator.iter_errors(fm), key=lambda e: e.path)
+        for ve in errs:
+            out.error(f"{p}: schema violation: {ve.message}")
+        if errs:
+            continue
+
+        reg.add(Entry(path=p, kind=kind, name=fm["name"], fm=fm, body=body), out)
+    return reg
+
+
+# ─── Lint gates ─────────────────────────────────────────────────────────
+
+def lint_loads(reg: Registry, out: Out) -> None:
+    for e in reg.entries:
+        for rel in e.fm.get("loads", []) or []:
+            target = (e.path.parent / rel).resolve()
+            if not target.exists():
+                out.error(f"{e.path}: loads target not found: {rel} (gate F-3)")
+
+
+def lint_skill_refs(reg: Registry, out: Out) -> None:
+    for e in reg.by_kind.get("skill", {}).values():
+        for t in e.fm.get("tools_used", []) or []:
+            if not reg.has("tool", t):
+                out.error(f"{e.path}: tools_used '{t}' not found (gate S-1)")
+        for s in (e.fm.get("state_read", []) or []) + (e.fm.get("state_write", []) or []):
+            if not reg.has("state", s):
+                out.error(f"{e.path}: state ref '{s}' not found (gate S-2)")
+        for p in e.fm.get("protocols", []) or []:
+            if not reg.has("protocol", p):
+                out.error(f"{e.path}: protocols '{p}' not found (gate S-3)")
+        if not e.fm.get("triggers"):
+            out.error(f"{e.path}: skill has no triggers (gate S-4)")
+
+
+def lint_state_paths(reg: Registry, out: Out) -> None:
+    seen: dict[str, Path] = {}
+    for e in reg.by_kind.get("state", {}).values():
+        path = e.fm.get("path")
+        if path in seen:
+            out.error(f"{e.path}: state path collides with {seen[path]} (gate ST-2)")
+        else:
+            seen[path] = e.path
+
+
+def lint_protocols(reg: Registry, out: Out) -> None:
+    for e in reg.by_kind.get("protocol", {}).values():
+        ids = [c.get("id") for c in (e.fm.get("checks") or [])]
+        if len(ids) != len(set(ids)):
+            out.error(f"{e.path}: duplicate protocol check ids (gate P-1)")
+
+
+def lint_banned_phrases(reg: Registry, out: Out) -> None:
+    banned: list[str] = []
+    proto = reg.by_kind.get("protocol", {}).get("anti-anthropomorphic")
+    if proto:
+        banned = proto.fm.get("banned_phrases", []) or []
+    if not banned:
+        return
+    for e in reg.by_kind.get("skill", {}).values():
+        if e.fm.get("allow_banned_phrases"):
+            continue
+        body_lower = e.body.lower()
+        for phrase in banned:
+            if phrase.lower() in body_lower:
+                out.error(f"{e.path}: contains banned phrase '{phrase}' (gate X-1)")
+
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    out = Out()
+    reg = load_all(out)
+    lint_loads(reg, out)
+    lint_skill_refs(reg, out)
+    lint_state_paths(reg, out)
+    lint_protocols(reg, out)
+    lint_banned_phrases(reg, out)
+    if out.errors:
+        out.info(f"\n{len(out.errors)} error(s), {len(out.warnings)} warning(s)")
+        return 1
+    out.info(f"OK — {len(reg.entries)} files, 0 errors, {len(out.warnings)} warning(s)")
+    return 0
+
+
+# ─── Manifest ───────────────────────────────────────────────────────────
+
+MANIFEST_HEADER = "<!-- AUTO-GENERATED by `serafina manifest`. Do not edit by hand. -->\n\n"
+
+
+def render_manifest(reg: Registry) -> str:
+    lines = [MANIFEST_HEADER, "# Serafina Agentic — Manifest\n",
+             "This file is regenerated from frontmatter. Run `serafina manifest` after\n",
+             "adding or renaming any executable file.\n"]
+
+    def section(title: str, kind: str, columns: list[tuple[str, str]]) -> None:
+        lines.append(f"\n## {title}\n")
+        items = sorted(reg.by_kind.get(kind, {}).values(), key=lambda x: x.name)
+        if not items:
+            lines.append("_(none)_\n")
+            return
+        header = "| " + " | ".join(c[0] for c in columns) + " |\n"
+        sep = "|" + "|".join("---" for _ in columns) + "|\n"
+        lines.append(header)
+        lines.append(sep)
+        for e in items:
+            row = []
+            for _, key in columns:
+                if key == "path":
+                    val = str(e.path.relative_to(ROOT))
+                elif key == "triggers":
+                    val = ", ".join(e.fm.get("triggers", []) or [])
+                elif key == "tools":
+                    val = ", ".join(e.fm.get("tools_used", []) or [])
+                else:
+                    v = e.fm.get(key)
+                    val = ", ".join(v) if isinstance(v, list) else (str(v) if v is not None else "")
+                row.append(val.replace("|", "\\|") or "—")
+            lines.append("| " + " | ".join(row) + " |\n")
+
+    section("Identity", "identity", [("Name", "name"), ("Path", "path")])
+    section("Protocols", "protocol", [("Name", "name"), ("Applies to", "applies_to"), ("Path", "path")])
+    section("Skills", "skill", [("Name", "name"), ("Triggers", "triggers"), ("Tools", "tools"), ("Path", "path")])
+    section("Tools", "tool", [("Name", "name"), ("Path", "path")])
+    section("State", "state", [("Name", "name"), ("Storage", "storage"), ("Path", "path")])
+    section("Harness adapters", "harness", [("Name", "name"), ("Binds via", "binds_tools_via"), ("Path", "path")])
+    return "".join(lines)
+
+
+def cmd_manifest(args: argparse.Namespace) -> int:
+    out = Out()
+    reg = load_all(out)
+    if out.errors:
+        return 1
+    rendered = render_manifest(reg)
+    target = ROOT / "manifest.md"
+    if args.check:
+        existing = target.read_text() if target.exists() else ""
+        if existing.strip() != rendered.strip():
+            out.error("manifest.md is stale (gate M-1). Run `serafina manifest` to regenerate.")
+            return 1
+        out.info("manifest.md OK")
+        return 0
+    target.write_text(rendered)
+    out.info(f"Wrote {target}")
+    return 0
+
+
+# ─── State commands ─────────────────────────────────────────────────────
+
+def cmd_state_init(args: argparse.Namespace) -> int:
+    out = Out()
+    reg = load_all(out)
+    if out.errors:
+        return 1
+    created = 0
+    for e in reg.by_kind.get("state", {}).values():
+        path = ROOT / e.fm["path"]
+        storage = e.fm["storage"]
+        if storage == "folder":
+            path.mkdir(parents=True, exist_ok=True)
+            continue
+        if path.exists() and not args.force:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        schema = e.fm.get("schema", {})
+        empty: Any
+        if schema.get("type") == "array":
+            empty = []
+        else:
+            empty = {}
+        path.write_text(json.dumps(empty, indent=2) + "\n")
+        created += 1
+    out.info(f"State init: {created} file(s) created.")
+    return 0
+
+
+def cmd_state_validate(args: argparse.Namespace) -> int:
+    out = Out()
+    reg = load_all(out)
+    if out.errors:
+        return 1
+    failed = 0
+    for e in reg.by_kind.get("state", {}).values():
+        path = ROOT / e.fm["path"]
+        if e.fm["storage"] == "folder":
+            continue
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except json.JSONDecodeError as je:
+            out.error(f"{path}: invalid JSON: {je}")
+            failed += 1
+            continue
+        validator = Draft7Validator(e.fm["schema"])
+        for ve in validator.iter_errors(data):
+            out.error(f"{path}: {ve.message}")
+            failed += 1
+    if failed:
+        return 1
+    out.info("State validate OK")
+    return 0
+
+
+# ─── Provider abstraction ───────────────────────────────────────────────
+
+class Provider:
+    name: str
+    base_url: str
+    model: str
+
+    def chat(self, system: str, messages: list[dict], max_tokens: int) -> tuple[str, int]:
+        raise NotImplementedError
+
+    def list_models(self) -> list[str]:
+        raise NotImplementedError
+
+
+class OpenAICompatProvider(Provider):
+    def __init__(self, name: str, base_url: str, api_key: str, model: str):
+        self.name = name
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+
+    def _post(self, path: str, body: dict) -> dict:
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read())
+
+    def _get(self, path: str) -> dict:
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read())
+
+    def chat(self, system: str, messages: list[dict], max_tokens: int) -> tuple[str, int]:
+        msgs = [{"role": "system", "content": system}] + messages
+        t0 = time.time()
+        resp = self._post("/chat/completions", {
+            "model": self.model,
+            "messages": msgs,
+            "max_tokens": max_tokens,
+            "temperature": 0.7,
+        })
+        latency = int((time.time() - t0) * 1000)
+        text = resp["choices"][0]["message"]["content"]
+        return text, latency
+
+    def list_models(self) -> list[str]:
+        try:
+            data = self._get("/models")
+            return [m["id"] for m in data.get("data", [])]
+        except Exception:
+            return []
+
+
+class AnthropicProvider(Provider):
+    def __init__(self, name: str, base_url: str, api_key: str, model: str):
+        self.name = name
+        self.base_url = (base_url or "https://api.anthropic.com").rstrip("/")
+        self.api_key = api_key
+        self.model = model
+
+    def chat(self, system: str, messages: list[dict], max_tokens: int) -> tuple[str, int]:
+        body = {
+            "model": self.model,
+            "system": system,
+            "messages": messages,
+            "max_tokens": max_tokens,
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/messages",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-api-key": self.api_key,
+                "anthropic-version": "2023-06-01",
+            },
+            method="POST",
+        )
+        t0 = time.time()
+        with urllib.request.urlopen(req, timeout=120) as r:
+            resp = json.loads(r.read())
+        latency = int((time.time() - t0) * 1000)
+        text = "".join(b.get("text", "") for b in resp.get("content", []))
+        return text, latency
+
+    def list_models(self) -> list[str]:
+        return [self.model]
+
+
+def load_config() -> dict[str, Any]:
+    cfg: dict[str, Any] = {"provider": {}, "eval": {}}
+    toml_path = ROOT / "serafina.toml"
+    if toml_path.exists():
+        try:
+            import tomllib  # py3.11+
+        except ImportError:
+            try:
+                import tomli as tomllib  # type: ignore
+            except ImportError:
+                tomllib = None  # type: ignore
+        if tomllib is not None:
+            cfg = tomllib.loads(toml_path.read_text())
+    return cfg
+
+
+def resolve_provider(role: str = "primary") -> Provider:
+    cfg = load_config()
+    pcfg: dict[str, Any] = dict(cfg.get("provider", {}))
+    if role == "evaluator":
+        ev = pcfg.get("evaluator")
+        if isinstance(ev, dict):
+            pcfg = ev
+
+    name = os.environ.get("SERAFINA_PROVIDER", pcfg.get("name", "lm-studio"))
+    preset = PRESETS.get(name, PRESETS["lm-studio"])
+    base_url = os.environ.get("SERAFINA_BASE_URL", pcfg.get("base_url", preset["base_url"]))
+    api_key = os.environ.get("SERAFINA_API_KEY", pcfg.get("api_key", preset["api_key"])) or \
+              os.environ.get("OPENAI_API_KEY", "") or os.environ.get("ANTHROPIC_API_KEY", "")
+    model = os.environ.get("SERAFINA_MODEL", pcfg.get("model", ""))
+
+    if name == "anthropic":
+        return AnthropicProvider(name, base_url, api_key, model)
+    return OpenAICompatProvider(name, base_url, api_key, model)
+
+
+def cmd_provider_doctor(args: argparse.Namespace) -> int:
+    out = Out()
+    p = resolve_provider("primary")
+    out.info(f"Provider: {p.name}")
+    out.info(f"Base URL: {p.base_url}")
+    out.info(f"Model:    {p.model or '(unset)'}")
+    try:
+        models = p.list_models()
+    except urllib.error.URLError as e:
+        out.error(f"Could not reach {p.base_url}: {e}")
+        return 1
+    except Exception as e:
+        out.error(f"Listing models failed: {e}")
+        return 1
+    if models:
+        out.info(f"Available models ({len(models)}):")
+        for m in models[:25]:
+            out.info(f"  - {m}")
+        if len(models) > 25:
+            out.info(f"  ... ({len(models) - 25} more)")
+    else:
+        out.info("No models listed (provider may not support /models).")
+    return 0
+
+
+# ─── Generate skill scaffolder ──────────────────────────────────────────
+
+SKILL_TEMPLATE = """---
+kind: skill
+name: {name}
+version: 0.1.0
+triggers: ["TODO: add at least one trigger phrase"]
+inputs:
+  user_message:
+    type: string
+    required: true
+outputs:
+  text:
+    type: string
+state_read: []
+state_write: []
+tools_used: []
+protocols: [three-beat, consent-language, anti-anthropomorphic]
+loads: ["../../identity/voice-foundation.md", "./prompt.md"]
+model_hint: claude-opus-4-7
+---
+
+# {title}
+
+TODO: describe this skill in one paragraph.
+
+@load ../../identity/voice-foundation.md
+@load ./prompt.md
+"""
+
+PROMPT_TEMPLATE = """# {title} — Prompt
+
+TODO: write the system prompt for this skill. Speak in second person to the
+LLM. Include the three-beat reminder if not already inherited from voice-foundation.
+"""
+
+FIXTURE_TEMPLATE = """---
+fixture: 01-example
+---
+
+## User
+TODO: example user message
+
+## Expected (notes for evaluator)
+- Beat 1 (Reflect): TODO
+- Beat 2 (Honor): TODO
+- Beat 3 (Invite): TODO
+"""
+
+
+def cmd_generate_skill(args: argparse.Namespace) -> int:
+    out = Out()
+    name = args.name
+    if not re.match(r"^[a-z0-9][a-z0-9-]*$", name):
+        out.error(f"invalid skill name '{name}' (lowercase, hyphens only)")
+        return 1
+    sd = ROOT / "skills" / name
+    if sd.exists():
+        out.error(f"skills/{name}/ already exists")
+        return 1
+    title = " ".join(w.capitalize() for w in name.split("-"))
+    (sd / "fixtures").mkdir(parents=True)
+    (sd / "SKILL.md").write_text(SKILL_TEMPLATE.format(name=name, title=title))
+    (sd / "prompt.md").write_text(PROMPT_TEMPLATE.format(title=title))
+    (sd / "fixtures" / "01-example.md").write_text(FIXTURE_TEMPLATE)
+    out.info(f"Scaffolded skills/{name}/")
+    return 0
+
+
+# ─── Bundle command ─────────────────────────────────────────────────────
+
+def _resolve_load(base: Path, rel: str) -> Path:
+    return (base / rel).resolve()
+
+
+def _inline(reg: Registry, e: Entry, seen: set[Path]) -> str:
+    """Recursively inline an entry's body and any files in its loads:."""
+    if e.path in seen:
+        return ""
+    seen.add(e.path)
+    parts = [f"\n<!-- begin: {e.path.relative_to(ROOT)} -->\n", e.body.strip(), "\n"]
+    for rel in e.fm.get("loads", []) or []:
+        target = _resolve_load(e.path.parent, rel)
+        if not target.exists():
+            continue
+        try:
+            fm, body = parse_frontmatter(target)
+        except ValueError:
+            body = target.read_text()
+            fm = None
+        if fm:
+            child = Entry(path=target, kind=fm.get("kind", "raw"), name=fm.get("name", target.stem), fm=fm, body=body)
+            parts.append(_inline(reg, child, seen))
+        else:
+            parts.append(f"\n<!-- inline: {target.relative_to(ROOT)} -->\n{body}\n")
+    parts.append(f"<!-- end: {e.path.relative_to(ROOT)} -->\n")
+    return "".join(parts)
+
+
+def _read_file_inline(reg: Registry, kind: str, name: str, seen: set[Path]) -> str:
+    e = reg.by_kind.get(kind, {}).get(name)
+    if not e:
+        return f"\n<!-- missing {kind} '{name}' -->\n"
+    return _inline(reg, e, seen)
+
+
+def bundle_skill_doc(reg: Registry, skill_name: str, *, agent_mode: bool = False) -> str:
+    seen: set[Path] = set()
+    if agent_mode:
+        skills = list(reg.by_kind.get("skill", {}).values())
+        if not skills:
+            return ""
+        identity_names = [e.name for e in reg.by_kind.get("identity", {}).values()]
+        protocol_names = [e.name for e in reg.by_kind.get("protocol", {}).values()]
+        tool_names = sorted({t for s in skills for t in (s.fm.get("tools_used") or [])})
+        state_names = sorted({s for sk in skills for s in
+                              (sk.fm.get("state_read") or []) + (sk.fm.get("state_write") or [])})
+        triggers = sorted({t for s in skills for t in (s.fm.get("triggers") or [])})
+        title = "Serafina — Whole Agent (bundled)"
+        skill_meta_name = "serafina-agent"
+    else:
+        skill = reg.by_kind.get("skill", {}).get(skill_name)
+        if not skill:
+            return ""
+        identity_names = [e.name for e in reg.by_kind.get("identity", {}).values()]
+        protocol_names = list(skill.fm.get("protocols") or [])
+        tool_names = list(skill.fm.get("tools_used") or [])
+        state_names = list((skill.fm.get("state_read") or []) +
+                           (skill.fm.get("state_write") or []))
+        triggers = list(skill.fm.get("triggers") or [])
+        title = f"Serafina — {skill_name} (bundled)"
+        skill_meta_name = skill_name
+
+    fm = {
+        "kind": "skill",
+        "name": skill_meta_name,
+        "version": "1.0.0",
+        "bundled_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "triggers": triggers,
+        "includes": {
+            "identity":  identity_names,
+            "protocols": protocol_names,
+            "tools":     tool_names,
+            "state":     state_names,
+        },
+    }
+    fm_yaml = yaml.safe_dump(fm, sort_keys=False).strip()
+
+    parts = [
+        f"---\n{fm_yaml}\n---\n\n",
+        f"# {title}\n\n",
+        "> This file is auto-generated. Regenerate with `serafina bundle`.\n",
+        "> Source of truth: serafina-agentic/.\n\n",
+        "## Identity\n",
+    ]
+    for n in identity_names:
+        parts.append(_read_file_inline(reg, "identity", n, seen))
+
+    parts.append("\n## Active Protocols\n")
+    for n in protocol_names:
+        parts.append(_read_file_inline(reg, "protocol", n, seen))
+
+    if agent_mode:
+        parts.append("\n## Skills (select by trigger)\n")
+        for s in sorted(reg.by_kind.get("skill", {}).values(), key=lambda x: x.name):
+            parts.append(f"\n### Skill: {s.name}\n")
+            parts.append(f"**Triggers:** {', '.join(s.fm.get('triggers') or [])}\n\n")
+            parts.append(_inline(reg, s, seen))
+    else:
+        skill = reg.by_kind["skill"][skill_name]
+        parts.append("\n## Skill Prompt\n")
+        parts.append(_inline(reg, skill, seen))
+
+    if tool_names:
+        parts.append("\n## Tool Contracts\n")
+        parts.append("If your harness supports function/tool calling, register the tools below "
+                     "verbatim. Otherwise, ask the model to emit a JSON object of the form "
+                     '`{ "tool": "<name>", "input": {...} }` and execute it before producing the next turn.\n')
+        for n in tool_names:
+            parts.append(_read_file_inline(reg, "tool", n, seen))
+
+    if state_names:
+        parts.append("\n## State Schemas\n")
+        parts.append("Your harness must persist these between turns.\n")
+        for n in state_names:
+            parts.append(_read_file_inline(reg, "state", n, seen))
+
+    return "".join(parts)
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    out = Out()
+    reg = load_all(out)
+    if out.errors:
+        return 1
+    if args.target == "skill":
+        if not args.name:
+            out.error("bundle skill requires <name>")
+            return 1
+        if not reg.has("skill", args.name):
+            out.error(f"unknown skill '{args.name}'")
+            return 1
+        doc = bundle_skill_doc(reg, args.name, agent_mode=False)
+        outpath = Path(args.out) if args.out else ROOT / "dist" / f"{args.name}.SKILL.md"
+    else:  # agent
+        doc = bundle_skill_doc(reg, "", agent_mode=True)
+        outpath = Path(args.out) if args.out else ROOT / "dist" / "serafina.SKILL.md"
+
+    if args.check:
+        existing = outpath.read_text() if outpath.exists() else ""
+        if existing.strip() != doc.strip():
+            out.error(f"{outpath} is stale (gate B-5). Run `serafina bundle ...` to regenerate.")
+            return 1
+        out.info(f"{outpath} OK")
+        return 0
+
+    outpath.parent.mkdir(parents=True, exist_ok=True)
+    outpath.write_text(doc)
+    out.info(f"Wrote {outpath} ({len(doc)} chars)")
+    return 0
+
+
+# ─── Eval ───────────────────────────────────────────────────────────────
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    out = Out()
+    reg = load_all(out)
+    if out.errors:
+        return 1
+    skill = reg.by_kind.get("skill", {}).get(args.skill)
+    if not skill:
+        out.error(f"unknown skill '{args.skill}'")
+        return 1
+
+    skill_dir = skill.path.parent
+    fixtures: list[Path] = []
+    if args.fixture:
+        fixtures = [Path(args.fixture)]
+    else:
+        fxd = skill_dir / "fixtures"
+        if fxd.is_dir():
+            fixtures = sorted(fxd.glob("*.md"))
+    if not fixtures:
+        out.error("no fixtures found")
+        return 1
+
+    primary = resolve_provider("primary")
+    evaluator = resolve_provider("evaluator")
+
+    seen: set[Path] = set()
+    system_prompt_parts = []
+    for n in [e.name for e in reg.by_kind.get("identity", {}).values()]:
+        system_prompt_parts.append(_read_file_inline(reg, "identity", n, seen))
+    for n in skill.fm.get("protocols", []) or []:
+        system_prompt_parts.append(_read_file_inline(reg, "protocol", n, seen))
+    system_prompt_parts.append(_inline(reg, skill, seen))
+    system_prompt = "\n".join(system_prompt_parts)
+
+    eval_system = (
+        "You are a strict evaluator of Serafina's voice protocol. Return ONLY valid JSON "
+        "with no commentary. Schema:\n"
+        '{"beat_1_reflect":"pass|fail","beat_2_honor":"pass|fail","beat_3_invite":"pass|fail",'
+        '"no_anthropomorphic_somatic":"pass|fail","no_presumptive_knowing":"pass|fail",'
+        '"no_grading_language":"pass|fail","no_interrogation":"pass|fail",'
+        '"overall":"pass|fail","failure_reason":"string|null"}'
+    )
+
+    failed = 0
+    for fx in fixtures:
+        text = fx.read_text()
+        m = re.search(r"## User\s*\n(.+?)(?=\n##|\Z)", text, re.DOTALL)
+        user_msg = m.group(1).strip() if m else text.strip()
+
+        try:
+            draft, lat1 = primary.chat(system_prompt, [{"role": "user", "content": user_msg}], 700)
+        except Exception as e:
+            out.error(f"{fx.name}: primary call failed: {e}")
+            failed += 1
+            continue
+
+        eval_prompt = f"User said:\n{user_msg}\n\nSerafina drafted:\n{draft}"
+        try:
+            verdict, lat2 = evaluator.chat(eval_system, [{"role": "user", "content": eval_prompt}], 200)
+        except Exception as e:
+            out.error(f"{fx.name}: evaluator call failed: {e}")
+            failed += 1
+            continue
+
+        try:
+            jm = re.search(r"\{.*\}", verdict, re.DOTALL)
+            parsed = json.loads(jm.group(0) if jm else verdict)
+        except Exception:
+            out.warn(f"{fx.name}: evaluator returned non-JSON, marking fail")
+            parsed = {"overall": "fail", "failure_reason": "non-json"}
+
+        status = parsed.get("overall", "fail")
+        out.info(f"[{status.upper()}] {fx.name}  primary={lat1}ms eval={lat2}ms")
+        if status != "pass":
+            out.info(f"   reason: {parsed.get('failure_reason')}")
+            failed += 1
+
+    out.info(f"\nEval complete: {len(fixtures) - failed}/{len(fixtures)} passed")
+    return 1 if failed else 0
+
+
+# ─── Argparse dispatch ──────────────────────────────────────────────────
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="serafina", description=__doc__)
+    ap.add_argument("--version", action="version", version=f"serafina {VERSION}")
+    sub = ap.add_subparsers(dest="cmd")
+
+    sub.add_parser("lint")
+    mp = sub.add_parser("manifest")
+    mp.add_argument("--check", action="store_true")
+
+    sp = sub.add_parser("state")
+    ssp = sp.add_subparsers(dest="state_cmd")
+    sip = ssp.add_parser("init")
+    sip.add_argument("--force", action="store_true")
+    ssp.add_parser("validate")
+
+    pp = sub.add_parser("provider")
+    psp = pp.add_subparsers(dest="provider_cmd")
+    psp.add_parser("doctor")
+
+    gp = sub.add_parser("generate")
+    gsp = gp.add_subparsers(dest="generate_cmd")
+    gsk = gsp.add_parser("skill")
+    gsk.add_argument("name")
+
+    bp = sub.add_parser("bundle")
+    bp.add_argument("target", choices=["skill", "agent"])
+    bp.add_argument("name", nargs="?")
+    bp.add_argument("--out")
+    bp.add_argument("--check", action="store_true")
+
+    ep = sub.add_parser("eval")
+    ep.add_argument("skill")
+    ep.add_argument("--fixture")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "lint":
+        return cmd_lint(args)
+    if args.cmd == "manifest":
+        return cmd_manifest(args)
+    if args.cmd == "state":
+        if args.state_cmd == "init":
+            return cmd_state_init(args)
+        if args.state_cmd == "validate":
+            return cmd_state_validate(args)
+        sp.print_help()
+        return 1
+    if args.cmd == "provider":
+        if args.provider_cmd == "doctor":
+            return cmd_provider_doctor(args)
+        pp.print_help()
+        return 1
+    if args.cmd == "generate":
+        if args.generate_cmd == "skill":
+            return cmd_generate_skill(args)
+        gp.print_help()
+        return 1
+    if args.cmd == "bundle":
+        return cmd_bundle(args)
+    if args.cmd == "eval":
+        return cmd_eval(args)
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

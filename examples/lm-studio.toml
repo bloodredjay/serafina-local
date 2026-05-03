@@ -1,0 +1,18 @@
+# LM Studio — local OpenAI-compatible server.
+# Open LM Studio, load a chat model, click "Start Server" (default port 1234).
+
+[provider]
+name      = "lm-studio"
+base_url  = "http://localhost:1234/v1"
+api_key   = "lm-studio"
+model     = "qwen2.5-coder-32b-instruct"
+
+[provider.evaluator]
+name     = "lm-studio"
+base_url = "http://localhost:1234/v1"
+model    = "qwen2.5-7b-instruct"
+
+[eval]
+max_attempts          = 3
+primary_max_tokens    = 700
+evaluator_max_tokens  = 200

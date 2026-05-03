@@ -1,0 +1,13 @@
+# Ollama — local model runner with OpenAI-compatible endpoint.
+# Start: ollama serve, then `ollama pull llama3.3` once.
+
+[provider]
+name      = "ollama"
+base_url  = "http://localhost:11434/v1"
+api_key   = "ollama"
+model     = "llama3.3"
+
+[eval]
+max_attempts          = 3
+primary_max_tokens    = 700
+evaluator_max_tokens  = 200

@@ -1,0 +1,13 @@
+# vLLM — high-throughput OpenAI-compatible server.
+# Start: python -m vllm.entrypoints.openai.api_server --model <hf-id>
+
+[provider]
+name      = "vllm"
+base_url  = "http://localhost:8000/v1"
+api_key   = "EMPTY"
+model     = "meta-llama/Llama-3.3-70B-Instruct"
+
+[eval]
+max_attempts          = 3
+primary_max_tokens    = 700
+evaluator_max_tokens  = 200

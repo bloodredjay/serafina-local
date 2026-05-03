@@ -1,0 +1,11 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Identity",
+  "type": "object",
+  "required": ["kind", "name"],
+  "properties": {
+    "kind": { "const": "identity" },
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }
+  },
+  "additionalProperties": true
+}

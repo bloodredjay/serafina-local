@@ -1,0 +1,18 @@
+# Anthropic — primary Claude Opus, evaluator Claude Haiku (mirrors original).
+# Set ANTHROPIC_API_KEY or SERAFINA_API_KEY in your environment.
+
+[provider]
+name      = "anthropic"
+base_url  = "https://api.anthropic.com"
+api_key   = ""        # or set $ANTHROPIC_API_KEY / $SERAFINA_API_KEY
+model     = "claude-opus-4-7"
+
+[provider.evaluator]
+name     = "anthropic"
+base_url = "https://api.anthropic.com"
+model    = "claude-haiku-4-5-20251001"
+
+[eval]
+max_attempts          = 3
+primary_max_tokens    = 700
+evaluator_max_tokens  = 200
